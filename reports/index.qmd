@@ -1,0 +1,434 @@
+---
+title: "Catastrophes naturelles, valeurs extrêmes et réassurance"
+subtitle: "Fréquence des arrêtés CatNat, pluies extrêmes et tarification d'une tranche XL, en R"
+author: "Nour Bermelli"
+date: "décembre 2026"
+lang: fr
+format:
+  html:
+    toc: true
+    toc-location: left
+    code-fold: true
+    code-summary: "Voir le code"
+    embed-resources: true
+    theme: cosmo
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(fitdistrplus)
+library(extRemes)
+library(tidyverse)
+library(here)
+library(knitr)
+
+fmt  <- function(x, d = 1) format(round(x, d), decimal.mark = ",", big.mark = " ", nsmall = d)
+fmt0 <- function(x) format(round(x), big.mark = " ")
+options(timeout = 900)
+theme_set(theme_minimal(base_size = 12))
+bleu  <- "#2a6f97"
+rouge <- "#c1121f"
+```
+
+```{r}
+#| label: calculs-A
+#| include: false
+# ---------- Partie A : arrêtés CatNat ----------
+fic_catnat <- here("data", "raw", "catnat.csv")
+if (!file.exists(fic_catnat)) {
+  download.file("https://www.data.gouv.fr/api/1/datasets/r/b3d02000-5f25-4967-a210-a4051dd620a1",
+                fic_catnat, mode = "wb")
+}
+noms_col <- c("id", "code_insee", "commune", "code_epci", "epci", "code_dep", "departement",
+              "code_reg", "code_petr", "petr", "code_pnr", "pnr", "peril",
+              "debut_evt", "fin_evt", "date_arrete")
+catnat <- read_delim(fic_catnat, delim = ";", col_names = noms_col,
+                     col_types = cols(.default = col_character())) |>
+  filter(str_detect(id, "^[0-9]+$")) |>
+  mutate(annee = year(as.Date(str_sub(debut_evt, 1, 10))),
+         famille = case_when(
+           peril == "Inondations" ~ "Inondation",
+           peril %in% c("Sécheresse", "Retrait-gonflement des argiles") ~ "Sécheresse",
+           peril == "Mouvements de terrain" ~ "Mouvements de terrain",
+           .default = "Autres"))
+n_arretes <- nrow(catnat)
+
+fic_cog <- here("data", "raw", "v_commune_2025.csv")
+if (!file.exists(fic_cog)) {
+  download.file("https://www.insee.fr/fr/statistiques/fichier/8377162/v_commune_2025.csv",
+                fic_cog, mode = "wb")
+}
+communes_dep <- read_csv(fic_cog, col_types = cols(.default = col_character())) |>
+  filter(TYPECOM == "COM") |>
+  count(DEP, name = "nb_communes") |>
+  rename(code_dep = DEP)
+
+base <- catnat |>
+  filter(!str_starts(code_dep, "97")) |>
+  count(code_dep, annee, famille, name = "nb_arretes") |>
+  complete(code_dep, annee = 1982:2025, famille, fill = list(nb_arretes = 0)) |>
+  filter(between(annee, 1983, 2023)) |>
+  filter(!(famille == "Sécheresse" & annee < 1988)) |>
+  left_join(communes_dep, by = "code_dep") |>
+  mutate(famille = factor(famille, levels = c("Inondation", "Sécheresse",
+                                              "Mouvements de terrain", "Autres")),
+         annee_c = annee - 2003)
+
+base_mod <- base |> filter(famille != "Autres") |> mutate(famille = droplevels(famille))
+
+f_base <- nb_arretes ~ famille + famille:annee_c + offset(log(nb_communes))
+f_dep  <- nb_arretes ~ famille + famille:annee_c + code_dep + offset(log(nb_communes))
+
+m_pois     <- glm(f_base, family = poisson, data = base_mod)
+m_pois_dep <- glm(f_dep,  family = poisson, data = base_mod)
+m_nb       <- MASS::glm.nb(f_base, data = base_mod, start = coef(m_pois), init.theta = 1,
+                           control = glm.control(maxit = 100))
+m_nb_dep   <- MASS::glm.nb(f_dep, data = base_mod, start = coef(m_pois_dep), init.theta = 1,
+                           control = glm.control(maxit = 100))
+
+dispersion <- sum(residuals(m_pois, type = "pearson")^2) / df.residual(m_pois)
+
+tendances <- broom::tidy(m_nb_dep) |>
+  filter(str_detect(term, ":annee_c")) |>
+  mutate(famille  = term |> str_remove("^famille") |> str_remove(":annee_c$"),
+         evol_pct = 100 * (exp(estimate) - 1),
+         ic_bas   = 100 * (exp(estimate - 1.96 * std.error) - 1),
+         ic_haut  = 100 * (exp(estimate + 1.96 * std.error) - 1))
+sech <- filter(tendances, famille == "Sécheresse")
+```
+
+```{r}
+#| label: calculs-B
+#| include: false
+# ---------- Partie B : pluies extrêmes ----------
+deps <- c("75", "30", "34", "06")
+fic_meteo <- function(dep) here("data", "raw", paste0("Q_", dep, "_1950-2024.csv.gz"))
+for (d in deps) {
+  if (!file.exists(fic_meteo(d))) {
+    download.file(paste0("https://meteofrance.s3.sbg.io.cloud.ovh.net/data/synchro_ftp/BASE/QUOT/Q_",
+                         d, "_previous-1950-2024_RR-T-Vent.csv.gz"),
+                  fic_meteo(d), mode = "wb")
+  }
+}
+pluie <- map(deps, \(d) read_delim(fic_meteo(d), delim = ";",
+                                   col_types = cols_only(NUM_POSTE = col_character(),
+                                                         NOM_USUEL = col_character(),
+                                                         AAAAMMJJ  = col_character(),
+                                                         RR        = col_double()))) |>
+  list_rbind() |>
+  filter(!is.na(RR)) |>
+  mutate(annee = as.integer(str_sub(AAAAMMJJ, 1, 4)), dep = str_sub(NUM_POSTE, 1, 2))
+
+annuel <- pluie |>
+  group_by(dep, NUM_POSTE, NOM_USUEL, annee) |>
+  summarise(n_jours = n(), rr_max = max(RR), .groups = "drop") |>
+  filter(n_jours >= 330)
+
+stations <- annuel |>
+  count(dep, NUM_POSTE, NOM_USUEL, name = "n_annees") |>
+  group_by(dep) |>
+  slice_max(n_annees, n = 1, with_ties = FALSE) |>
+  ungroup()
+
+maxima      <- annuel |> semi_join(stations, by = "NUM_POSTE")
+par_station <- split(maxima, maxima$NOM_USUEL)
+fits_gev    <- map(par_station, \(d) fevd(d$rr_max, type = "GEV"))
+
+params_gev <- map(fits_gev, \(f) as_tibble_row(f$results$par)) |> list_rbind(names_to = "station")
+
+niveaux_gev <- map(fits_gev, \(f) {
+  rl <- return.level(f, return.period = c(10, 50, 100), do.ci = TRUE)
+  tibble(periode = c(10, 50, 100), ic_bas = rl[, 1], estimation = rl[, 2], ic_haut = rl[, 3])
+}) |> list_rbind(names_to = "station")
+
+tests_ns <- map(par_station, \(d) {
+  d  <- d |> mutate(annee_c = annee - 1987) |> as.data.frame()
+  f0 <- fevd(rr_max, data = d, type = "GEV")
+  f1 <- fevd(rr_max, data = d, location.fun = ~ annee_c, type = "GEV")
+  lr <- lr.test(f0, f1)
+  tibble(mu1_mm_par_decennie = unname(10 * f1$results$par["mu1"]),
+         stat_lr = unname(lr$statistic), p_value = lr$p.value)
+}) |> list_rbind(names_to = "station")
+
+# GPD sur la station du Gard
+st_gard  <- filter(stations, dep == "30")
+rr_gard  <- pluie |>
+  semi_join(filter(annuel, NUM_POSTE == st_gard$NUM_POSTE), by = c("NUM_POSTE", "annee")) |>
+  pull(RR)
+u_gard   <- unname(quantile(rr_gard, 0.995))
+fit_gpd_gard <- fevd(rr_gard, threshold = u_gard, type = "GP")
+rl_gpd_gard  <- return.level(fit_gpd_gard, return.period = c(10, 50, 100), do.ci = TRUE)
+gev_gard_100 <- filter(niveaux_gev, station == st_gard$NOM_USUEL, periode == 100)
+```
+
+```{r}
+#| label: calculs-C
+#| include: false
+# ---------- Partie C : sinistres incendie et réassurance ----------
+data("danishuni", package = "fitdistrplus")
+pertes   <- danishuni$Loss
+n        <- length(pertes)
+n_annees <- n_distinct(year(danishuni$Date))
+lambda   <- n / n_annees
+
+u       <- 10
+n_u     <- sum(pertes > u)
+fit_gpd <- fevd(pertes, threshold = u, type = "GP")
+sigma   <- unname(fit_gpd$results$par["scale"])
+xi      <- unname(fit_gpd$results$par["shape"])
+ci_xi   <- ci(fit_gpd, type = "parameter")["shape", ]
+
+fit_ln  <- suppressWarnings(fitdist(pertes, "lnorm"))
+meanlog <- unname(fit_ln$estimate["meanlog"])
+sdlog   <- unname(fit_ln$estimate["sdlog"])
+
+queue_gpd <- function(x) n_u * (1 + xi * (x - u) / sigma)^(-1 / xi)
+
+comparaison <- tibble(montant = c(20, 50, 100, 150, 250)) |>
+  mutate(observe    = map_int(montant, \(s) sum(pertes > s)),
+         lognormale = n * plnorm(montant, meanlog, sdlog, lower.tail = FALSE),
+         gpd        = queue_gpd(montant))
+
+priorite <- 20
+portee   <- 50
+
+sev_gpd <- function(m) {
+  dans_queue <- runif(m) < n_u / n
+  x <- sample(pertes[pertes <= u], m, replace = TRUE)
+  x[dans_queue] <- u + sigma / xi * (runif(sum(dans_queue))^(-xi) - 1)
+  x
+}
+sev_ln <- function(m) rlnorm(m, meanlog, sdlog)
+
+simuler <- function(n_sim, sev_fun) {
+  nb   <- rpois(n_sim, lambda)
+  id   <- rep(seq_len(n_sim), nb)
+  x    <- sev_fun(sum(nb))
+  cede <- pmin(pmax(x - priorite, 0), portee)
+  tot  <- rowsum(cbind(brut = x, cede = cede), id)
+  tibble(brut = tot[, "brut"], cede = tot[, "cede"], net = brut - cede)
+}
+
+set.seed(2026)
+sim_gpd <- simuler(50000, sev_gpd)
+sim_ln  <- simuler(50000, sev_ln)
+
+indicateurs <- function(s) {
+  var995 <- quantile(s, 0.995, names = FALSE)
+  c(moyenne = mean(s), VaR_99.5 = var995, TVaR_99.5 = mean(s[s >= var995]))
+}
+i_gpd_brut <- indicateurs(sim_gpd$brut)
+i_gpd_net  <- indicateurs(sim_gpd$net)
+i_ln_brut  <- indicateurs(sim_ln$brut)
+
+risque <- list("GPD, brut"        = sim_gpd$brut,
+               "GPD, net"         = sim_gpd$net,
+               "Lognormale, brut" = sim_ln$brut,
+               "Lognormale, net"  = sim_ln$net) |>
+  map(\(s) as_tibble_row(indicateurs(s))) |>
+  list_rbind(names_to = "cas")
+
+cede_hist <- pmin(pmax(pertes - priorite, 0), portee)
+primes <- tibble(
+  methode    = c("Burning cost historique", "Modèle GPD", "Modèle lognormal"),
+  prime_pure = c(sum(cede_hist) / n_annees, mean(sim_gpd$cede), mean(sim_ln$cede)))
+```
+
+## En bref
+
+Trois questions d'assurance non-vie face au climat, traitées sur des données publiques :
+
+- **Les catastrophes naturelles reconnues sont-elles plus fréquentes ?** Sur `r fmt0(n_arretes)` arrêtés CatNat (1982-2025), un GLM binomial négatif avec exposition montre que la reconnaissance des **sécheresses progresse de `r fmt(sech$evol_pct)` % par an** (IC 95 % : `r fmt(sech$ic_bas)` à `r fmt(sech$ic_haut)`), alors que les inondations reculent. Le modèle de Poisson est rejeté (dispersion de `r fmt0(dispersion)`).
+- **Quelle pluie extrême attendre, et augmente-t-elle ?** Sur 4 stations de 75 ans, la pluie journalière centennale atteint **`r fmt0(gev_gard_100$estimation)` mm dans le Gard** (GEV), confirmée par une GPD (`r fmt0(rl_gpd_gard[3, 2])` mm). Le test du rapport de vraisemblance ne met pas en évidence de hausse robuste station par station.
+- **Combien coûte la queue des sinistres ?** Sur les sinistres incendie danois, la queue suit une GPD d'indice **xi = `r fmt(xi, 2)`**. Une lognormale **sous-estime la VaR à 99,5 % de près de `r fmt0(100 * (1 - i_ln_brut["VaR_99.5"] / i_gpd_brut["VaR_99.5"]))` %** et donne une prime de tranche 50 xs 20 environ `r fmt0(primes$prime_pure[2] / primes$prime_pure[3])` fois trop faible.
+
+## A. Fréquence des catastrophes naturelles en France
+
+**Données.** Arrêtés de reconnaissance de l'état de catastrophe naturelle par commune (base GASPAR, data.gouv.fr), regroupés par département, année et famille de péril, avec en exposition le nombre de communes (Code officiel géographique de l'Insee). France métropolitaine, 1983-2023. La sécheresse n'est retenue qu'à partir de 1988, avant quoi elle n'était pas couverte.
+
+```{r}
+#| label: fig-taux
+#| fig-cap: "Arrêtés de catastrophe naturelle pour 100 communes, par an et par famille de péril."
+#| fig-width: 9
+#| fig-height: 5
+base |>
+  group_by(famille, annee) |>
+  summarise(taux = 100 * sum(nb_arretes) / sum(nb_communes), .groups = "drop") |>
+  ggplot(aes(annee, taux)) +
+  geom_col(fill = bleu) +
+  facet_wrap(~ famille, scales = "free_y") +
+  labs(x = NULL, y = "Arrêtés pour 100 communes",
+       caption = "Source : GASPAR (data.gouv.fr), COG Insee 2025")
+```
+
+**Modèle.** Le nombre d'arrêtés N d'un département, une année, pour une famille, est modélisé par log E[N] = log(nombre de communes) + niveau de la famille + pente annuelle de la famille (+ effet département).
+La famille « Autres », surtout des tempêtes, est exclue des modèles : sa chute est d'abord réglementaire (depuis 1990, le vent relève de la garantie tempête des contrats et non plus du régime CatNat).
+
+```{r}
+#| label: tab-aic
+tibble(modele = c("Poisson", "Poisson + département",
+                  "Binomiale négative", "Binomiale négative + département"),
+       AIC = c(AIC(m_pois), AIC(m_pois_dep), AIC(m_nb), AIC(m_nb_dep))) |>
+  kable(digits = 0, format.args = list(big.mark = " "),
+        col.names = c("Modèle", "AIC"),
+        caption = "Choix du modèle : le plus petit AIC gagne.")
+```
+
+La surdispersion est massive sous Poisson (statistique de Pearson de `r fmt0(dispersion)` au lieu de 1). La binomiale négative la prend en compte (theta = `r fmt(m_nb_dep$theta, 2)`). L'effet département améliore peu l'ajustement : la variabilité vient surtout des **années de crise** (1999, 2003, 2018, 2022), qui touchent tout le territoire en même temps.
+
+```{r}
+#| label: fig-tendances
+#| fig-cap: "Évolution annuelle du nombre d'arrêtés par commune (binomiale négative avec effet département, IC à 95 %)."
+#| fig-width: 8
+#| fig-height: 3
+ggplot(tendances, aes(evol_pct, fct_reorder(famille, evol_pct))) +
+  geom_vline(xintercept = 0, colour = "grey60") +
+  geom_pointrange(aes(xmin = ic_bas, xmax = ic_haut),
+                  colour = ifelse(tendances$evol_pct > 0, rouge, bleu)) +
+  labs(x = "Évolution par an (%)", y = NULL)
+```
+
+**Lecture.** La sécheresse est le seul péril dont la reconnaissance augmente : `r fmt(sech$evol_pct)` % par an, soit environ un quadruplement en 35 ans. Une partie de cette hausse tient à l'assouplissement des critères de reconnaissance : un arrêté mesure une décision administrative, pas directement l'aléa. D'où la partie B, sur des mesures physiques.
+
+## B. Pluies extrêmes : niveaux de retour et non-stationnarité
+
+**Données.** Pluie quotidienne en 24 h (Météo-France, 1950-2024) pour la station la plus longue de 4 départements contrastés. Seules les années d'au moins 330 jours mesurés sont gardées.
+
+```{r}
+#| label: fig-maxima
+#| fig-cap: "Maxima annuels de pluie journalière, avec une droite de tendance indicative."
+#| fig-width: 9
+#| fig-height: 5
+ggplot(maxima, aes(annee, rr_max)) +
+  geom_point(colour = bleu, size = 1.3) +
+  geom_smooth(method = "lm", se = FALSE, colour = "grey40", linewidth = 0.6) +
+  facet_wrap(~ NOM_USUEL, scales = "free_y") +
+  labs(x = NULL, y = "Pluie maximale en 24 h (mm)",
+       caption = "Source : Météo-France, données quotidiennes (data.gouv.fr)")
+```
+
+**Loi GEV.** Les maxima annuels suivent une loi des valeurs extrêmes généralisée. La forme xi est positive partout : les queues sont lourdes.
+
+```{r}
+#| label: fig-niveaux
+#| fig-cap: "Niveaux de retour de la pluie journalière (GEV) avec intervalles de confiance à 95 %."
+#| fig-width: 9
+#| fig-height: 4
+niveaux_gev |>
+  mutate(periode = factor(paste(periode, "ans"), levels = c("10 ans", "50 ans", "100 ans"))) |>
+  ggplot(aes(periode, estimation)) +
+  geom_pointrange(aes(ymin = ic_bas, ymax = ic_haut), colour = bleu) +
+  facet_wrap(~ station, nrow = 1) +
+  labs(x = "Période de retour", y = "Pluie en 24 h (mm)")
+```
+
+```{r}
+#| label: tab-gev
+params_gev |>
+  left_join(niveaux_gev |> filter(periode == 100), by = "station") |>
+  transmute(station, xi = shape,
+            centennale = paste0(fmt0(estimation), " [", fmt0(ic_bas), " ; ", fmt0(ic_haut), "]")) |>
+  kable(digits = 2, col.names = c("Station", "Forme xi", "Pluie centennale (mm) [IC 95 %]"))
+```
+
+Pour la station du Gard, une approche par dépassements de seuil (GPD au-dessus de `r fmt0(u_gard)` mm, soit `r sum(rr_gard > u_gard)` jours) donne une pluie centennale de `r fmt0(rl_gpd_gard[3, 2])` mm [`r fmt0(rl_gpd_gard[3, 1])` ; `r fmt0(rl_gpd_gard[3, 3])`], très proche de la GEV : les deux méthodes concordent.
+
+**Les extrêmes augmentent-ils ?** On laisse la position de la GEV varier linéairement avec l'année, et on teste ce modèle contre la GEV stationnaire (rapport de vraisemblance, khi-deux à 1 degré de liberté).
+
+```{r}
+#| label: tab-ns
+tests_ns |>
+  kable(digits = c(0, 1, 2, 3),
+        col.names = c("Station", "Tendance de la position (mm / décennie)",
+                      "Statistique LR", "p-value"))
+```
+
+Seul Paris est significatif à 5 %, et de justesse ; aucune station ne l'est après correction pour 4 tests (Bonferroni, seuil 1,25 %). Une hausse de quelques millimètres par décennie reste trop faible face à la variabilité interannuelle pour être détectée sur une seule station : il faudrait une analyse régionale.
+
+## C. Sinistres incendie : queue, réassurance et capital
+
+**Données.** `r fmt0(n)` sinistres incendie de Copenhagen Re (1980-1990, millions de couronnes danoises corrigées de l'inflation), soit `r fmt0(lambda)` sinistres par an. Médiane : `r fmt(median(pertes))` M DKK ; maximum : `r fmt0(max(pertes))` M DKK.
+
+**Queue.** Au-dessus de u = 10 M DKK (`r n_u` sinistres), une GPD donne xi = `r fmt(xi, 2)` [`r fmt(ci_xi[1], 2)` ; `r fmt(ci_xi[3], 2)`], la valeur de référence de McNeil (1996) : une queue très lourde. Une lognormale ajustée sur l'ensemble des sinistres l'ignore complètement.
+
+```{r}
+#| label: fig-queue
+#| fig-cap: "Probabilité de dépasser un montant (échelles logarithmiques) : observations, GPD et lognormale."
+#| fig-width: 8
+#| fig-height: 5
+empirique <- tibble(x = sort(pertes[pertes > u]), survie = (n_u:1) / n)
+modeles <- tibble(x = seq(u, 300, length.out = 300)) |>
+  mutate(Lognormale = plnorm(x, meanlog, sdlog, lower.tail = FALSE),
+         GPD        = queue_gpd(x) / n) |>
+  pivot_longer(-x, names_to = "modele", values_to = "survie")
+
+ggplot() +
+  geom_point(data = empirique, aes(x, survie), colour = "grey30", size = 1) +
+  geom_line(data = modeles, aes(x, survie, colour = modele), linewidth = 0.9) +
+  scale_x_log10() + scale_y_log10() +
+  scale_colour_manual(values = c(GPD = bleu, Lognormale = rouge)) +
+  labs(x = "Montant (M DKK)", y = "P(X > x)", colour = NULL)
+```
+
+```{r}
+#| label: tab-comparaison
+comparaison |>
+  kable(digits = c(0, 0, 3, 1),
+        col.names = c("Montant (M DKK)", "Sinistres observés au-delà",
+                      "Prévus (lognormale)", "Prévus (GPD)"))
+```
+
+**Charge annuelle et capital.** Simulation Monte-Carlo de 50 000 années : nombre de sinistres de Poisson, coûts tirés parmi les sinistres observés sous 10 M DKK et dans la GPD au-dessus. La tranche de réassurance **50 xs 20** prend en charge, pour chaque sinistre, la part comprise entre 20 et 70 M DKK.
+
+```{r}
+#| label: tab-risque
+risque |>
+  kable(digits = 0, format.args = list(big.mark = " "),
+        col.names = c("Modèle et charge", "Moyenne", "VaR 99,5 %", "TVaR 99,5 %"),
+        caption = "Charge annuelle en M DKK, avant (brut) et après (net) la tranche 50 xs 20.")
+```
+
+```{r}
+#| label: tab-primes
+primes |>
+  kable(digits = 1, col.names = c("Méthode", "Prime pure annuelle (M DKK)"),
+        caption = "Prime pure de la tranche 50 xs 20.")
+```
+
+```{r}
+#| label: fig-brut-net
+#| fig-cap: "Charge annuelle brute et nette de la tranche (modèle GPD) ; traits pointillés : VaR à 99,5 %."
+#| fig-width: 8
+#| fig-height: 4
+sim_gpd |>
+  dplyr::select(brut, net) |>
+  pivot_longer(everything(), names_to = "charge", values_to = "montant") |>
+  ggplot(aes(montant, fill = charge)) +
+  geom_density(alpha = 0.5, colour = NA) +
+  geom_vline(xintercept = i_gpd_brut["VaR_99.5"], colour = rouge, linetype = 2) +
+  geom_vline(xintercept = i_gpd_net["VaR_99.5"],  colour = bleu,  linetype = 2) +
+  scale_fill_manual(values = c(brut = rouge, net = bleu)) +
+  coord_cartesian(xlim = c(0, quantile(sim_gpd$brut, 0.999))) +
+  labs(x = "Charge annuelle (M DKK)", y = "Densité", fill = NULL)
+```
+
+**Lecture.** Avec la GPD, la VaR à 99,5 % de la charge brute vaut `r fmt0(i_gpd_brut["VaR_99.5"])` M DKK, contre `r fmt0(i_ln_brut["VaR_99.5"])` avec la lognormale : un capital sous-estimé de près de moitié. La prime pure de la tranche est de `r fmt(primes$prime_pure[2])` M DKK par an avec la GPD, proche du burning cost historique (`r fmt(primes$prime_pure[1])`), contre `r fmt(primes$prime_pure[3])` avec la lognormale. La tranche réduit la VaR de `r fmt0(i_gpd_brut["VaR_99.5"] - i_gpd_net["VaR_99.5"])` M DKK (`r fmt(100 * (1 - i_gpd_net["VaR_99.5"] / i_gpd_brut["VaR_99.5"]))` %) : un effet limité, car la VaR est surtout portée par les très gros sinistres au-delà de 70 M DKK, qui restent à la charge de la cédante. Une tranche plus haute protégerait mieux le capital.
+
+## Limites
+
+- **Arrêtés CatNat** : un arrêté reconnaît un état de catastrophe, il ne mesure ni l'aléa ni le coût ; les critères de reconnaissance évoluent, surtout pour la sécheresse ; les observations d'une même année sont corrélées, ce qui rend les intervalles de confiance probablement trop étroits.
+- **Pluies extrêmes** : niveaux à 100 ans extrapolés depuis 75 ans de données, à lire avec leur intervalle ; intervalles par approximation normale (la vraisemblance profilée serait plus juste quand xi est élevé) ; pas de dégroupage des jours consécutifs pour la GPD ; 4 stations ne suffisent pas pour une conclusion régionale.
+- **Réassurance** : données anciennes sur 11 ans, utilisées comme cas d'école ; seuil u = 10 choisi selon la littérature ; tranche sans limite annuelle ni reconstitution ; fréquence et coûts supposés indépendants.
+
+## Sources
+
+- Arrêtés de catastrophe naturelle par commune (GASPAR), data.gouv.fr.
+- Code officiel géographique 2025, Insee.
+- Données climatologiques de base quotidiennes, Météo-France, data.gouv.fr.
+- Jeu `danishuni`, package R fitdistrplus ; McNeil A. J. (1996), « Estimating the tails of loss severity distributions using extreme value theory », *ASTIN Bulletin*.
+
+Code complet : [github.com/nr-bermelli/catnat-extremes-reassurance](https://github.com/nr-bermelli/catnat-extremes-reassurance).
