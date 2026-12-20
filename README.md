@@ -30,4 +30,4 @@ R 4.5, packages `tidyverse`, `extRemes`, `fitdistrplus`, `here`, `knitr`. Les do
 
 Un arrêté n'est pas un sinistre et les critères de reconnaissance évoluent ; les niveaux de retour à 100 ans sont extrapolés et doivent être lus avec leur intervalle de confiance ; les données danoises sont un cas d'école.
 
-Nour Bermelli, décembre 2026
+Nour Bermelli
