@@ -1,20 +1,16 @@
 ---
-title: "Catastrophes naturelles, valeurs extrêmes et réassurance"
-subtitle: "Fréquence des arrêtés CatNat, pluies extrêmes et tarification d'une tranche XL, en R"
-author: "Nour Bermelli"
-date: "décembre 2026"
 lang: fr
 format:
-  html:
-    toc: true
-    toc-location: left
-    code-fold: true
-    code-summary: "Voir le code"
-    embed-resources: true
-    theme: cosmo
+  gfm:
+    output-file: README.md
 execute:
+  echo: false
   warning: false
   message: false
+knitr:
+  opts_chunk:
+    fig.path: "reports/figures/"
+    dpi: 150
 ---
 
 ```{r}
@@ -238,6 +234,14 @@ primes <- tibble(
   prime_pure = c(sum(cede_hist) / n_annees, mean(sim_gpd$cede), mean(sim_ln$cede)))
 ```
 
+# Catastrophes naturelles, valeurs extrêmes et réassurance (R)
+
+Nour Bermelli, décembre 2026
+
+Fréquence des arrêtés de catastrophe naturelle, pluies extrêmes et tarification d'une tranche de réassurance, sur données publiques.
+
+**Outils :** R, tidyverse, GLM (Poisson, binomiale négative), extRemes (GEV, GPD), fitdistrplus, simulation Monte-Carlo, Quarto.
+
 ## En bref
 
 Trois questions d'assurance non-vie face au climat, traitées sur des données publiques :
@@ -431,4 +435,13 @@ sim_gpd |>
 - Données climatologiques de base quotidiennes, Météo-France, data.gouv.fr.
 - Jeu `danishuni`, package R fitdistrplus ; McNeil A. J. (1996), « Estimating the tails of loss severity distributions using extreme value theory », *ASTIN Bulletin*.
 
-Code complet : [github.com/nr-bermelli/catnat-extremes-reassurance](https://github.com/nr-bermelli/catnat-extremes-reassurance).
+## Contenu du dépôt
+
+- `R/01_catnat_frequence.qmd` : partie A (lecture, nettoyage, GLM de fréquence)
+- `R/02_pluies_extremes.qmd` : partie B (GEV, GPD, non-stationnarité)
+- `R/03_incendie_reassurance.qmd` : partie C (queue, Monte-Carlo, réassurance)
+- `README.qmd` : source de cette page (rendue en `README.md`, figures dans `reports/figures/`)
+
+## Reproduire
+
+R 4.5 avec les packages `tidyverse`, `extRemes`, `fitdistrplus`, `here` et `knitr`. Les données sont téléchargées automatiquement dans `data/raw/` (non suivi par git) au premier rendu : `quarto::quarto_render("README.qmd")`.
