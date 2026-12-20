@@ -1,0 +1,236 @@
+---
+title: "Partie B - Pluies extrêmes : GEV, GPD et non-stationnarité"
+author: "Nour Bermelli"
+format:
+  html:
+    toc: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+## 0. Packages
+
+`extRemes` est chargé **avant** `tidyverse`, pour que les fonctions de dplyr gardent la priorité.
+
+```{r}
+#| label: packages
+library(extRemes)
+library(tidyverse)
+library(here)
+```
+
+## 1. Téléchargement des données Météo-France (une seule fois)
+
+Source : data.gouv.fr, « Données climatologiques de base – quotidiennes » (Météo-France).
+Un fichier compressé `.csv.gz` par département, période 1950-2024, contenant la pluie (RR), la température et le vent.
+On prend 4 départements contrastés : **Paris (75)**, climat océanique de référence ; **Gard (30)** et **Hérault (34)**, épisodes cévenols ; **Alpes-Maritimes (06)**, épisodes méditerranéens.
+
+- `paste0()` colle des morceaux de texte sans espace : on construit l'adresse de chaque fichier à partir du code département.
+- La boucle `for` répète le téléchargement pour chaque département, seulement si le fichier manque.
+
+```{r}
+#| label: telechargement
+deps <- c("75", "30", "34", "06")
+
+url_meteo <- function(dep) {
+  paste0("https://meteofrance.s3.sbg.io.cloud.ovh.net/data/synchro_ftp/BASE/QUOT/Q_",
+         dep, "_previous-1950-2024_RR-T-Vent.csv.gz")
+}
+fic_meteo <- function(dep) here("data", "raw", paste0("Q_", dep, "_1950-2024.csv.gz"))
+
+options(timeout = 900)
+for (d in deps) {
+  if (!file.exists(fic_meteo(d))) download.file(url_meteo(d), fic_meteo(d), mode = "wb")
+}
+```
+
+## 2. Lecture
+
+- `read_delim()` lit directement un fichier `.gz`, sans le décompresser à la main.
+- `cols_only()` ne lit **que** les 4 colonnes utiles parmi la quarantaine du fichier : c'est beaucoup plus rapide et économe en mémoire.
+  `NUM_POSTE` = identifiant de la station, `NOM_USUEL` = son nom, `AAAAMMJJ` = la date, `RR` = la pluie en 24 h (mm).
+- `map(deps, lire_dep)` applique la fonction de lecture à chaque département et renvoie une liste de tableaux ; `list_rbind()` les empile en un seul.
+
+```{r}
+#| label: lecture
+lire_dep <- function(dep) {
+  read_delim(fic_meteo(dep), delim = ";",
+             col_types = cols_only(NUM_POSTE = col_character(),
+                                   NOM_USUEL = col_character(),
+                                   AAAAMMJJ  = col_character(),
+                                   RR        = col_double()))
+}
+
+pluie <- map(deps, lire_dep) |>
+  list_rbind() |>
+  filter(!is.na(RR)) |>
+  mutate(date  = ymd(AAAAMMJJ),
+         annee = year(date),
+         dep   = str_sub(NUM_POSTE, 1, 2))
+
+nrow(pluie)
+```
+
+## 3. Maxima annuels et choix des stations
+
+- Pour chaque station et chaque année : le nombre de jours mesurés et la pluie journalière maximale.
+- **Années incomplètes :** on ne garde que les années avec au moins 330 jours mesurés. Sinon, le maximum d'une année trouée peut être sous-estimé (l'orage a pu tomber un jour manquant).
+- **Une station par département :** celle qui a le plus d'années complètes. `slice_max(n_annees, n = 1)` garde la ligne au maximum dans chaque groupe.
+- `semi_join()` garde les lignes de `annuel` dont la station figure dans `stations` (un filtre par correspondance).
+
+```{r}
+#| label: maxima
+annuel <- pluie |>
+  group_by(dep, NUM_POSTE, NOM_USUEL, annee) |>
+  summarise(n_jours = n(), rr_max = max(RR), .groups = "drop") |>
+  filter(n_jours >= 330)
+
+stations <- annuel |>
+  count(dep, NUM_POSTE, NOM_USUEL, name = "n_annees") |>
+  group_by(dep) |>
+  slice_max(n_annees, n = 1, with_ties = FALSE) |>
+  ungroup()
+
+print(stations)   # chaque station doit avoir au moins 50 années complètes
+
+maxima <- annuel |> semi_join(stations, by = "NUM_POSTE")
+```
+
+```{r}
+#| label: graphique-maxima
+#| fig-width: 9
+#| fig-height: 5
+ggplot(maxima, aes(annee, rr_max)) +
+  geom_point(colour = "#2a6f97") +
+  geom_smooth(method = "lm", se = FALSE, colour = "grey40", linewidth = 0.6) +
+  facet_wrap(~ NOM_USUEL, scales = "free_y") +
+  labs(x = NULL, y = "Pluie maximale en 24 h (mm)",
+       title = "Maxima annuels de pluie journalière",
+       caption = "Source : Météo-France, données quotidiennes (data.gouv.fr)") +
+  theme_minimal()
+```
+
+## 4. Loi GEV sur les maxima annuels
+
+La loi des valeurs extrêmes généralisée (GEV) a 3 paramètres : **position** (mu), **échelle** (sigma) et **forme** (xi).
+Le signe de xi décide de la queue : xi > 0 = queue lourde (Fréchet, des records très élevés restent possibles), xi = 0 = Gumbel, xi < 0 = queue bornée (Weibull).
+
+- `split(maxima, maxima$NOM_USUEL)` découpe le tableau en une liste, un élément par station.
+- `fevd(x, type = "GEV")` ajuste la GEV par maximum de vraisemblance.
+- `as_tibble_row()` transforme le vecteur de paramètres en une ligne de tableau ; `list_rbind(names_to = "station")` empile les lignes en gardant le nom de la station.
+
+```{r}
+#| label: gev
+par_station <- split(maxima, maxima$NOM_USUEL)
+
+fits_gev <- map(par_station, \(d) fevd(d$rr_max, type = "GEV"))
+
+params_gev <- map(fits_gev, \(f) as_tibble_row(f$results$par)) |>
+  list_rbind(names_to = "station")
+print(as.data.frame(params_gev))
+```
+
+**Diagnostics :** pour chaque station, 4 graphiques (quantiles empiriques contre modèle, densité, courbe des niveaux de retour). Les points doivent suivre la diagonale.
+
+```{r}
+#| label: diagnostics-gev
+#| fig-width: 8
+#| fig-height: 7
+for (s in names(fits_gev)) {
+  plot(fits_gev[[s]])
+  title(s, outer = TRUE, line = -1)
+}
+```
+
+## 5. Niveaux de retour à 10, 50 et 100 ans
+
+Le niveau de retour à T ans est la pluie journalière dépassée **en moyenne une fois tous les T ans** (probabilité 1/T chaque année).
+`return.level(..., do.ci = TRUE)` donne l'estimation et l'intervalle de confiance à 95 % (approximation normale).
+
+```{r}
+#| label: niveaux-retour
+niveaux_gev <- map(fits_gev, \(f) {
+  rl <- return.level(f, return.period = c(10, 50, 100), do.ci = TRUE)
+  tibble(periode = c(10, 50, 100), ic_bas = rl[, 1], estimation = rl[, 2], ic_haut = rl[, 3])
+}) |>
+  list_rbind(names_to = "station")
+
+print(as.data.frame(niveaux_gev))
+```
+
+## 6. Dépassements de seuil (GPD), station du Gard
+
+Au lieu d'un seul maximum par an, on garde **tous les jours au-dessus d'un seuil u** : c'est plus d'information.
+Les excès au-dessus de u suivent une loi de Pareto généralisée (GPD). Tout repose sur le choix de u :
+
+- **Graphique des excès moyens** (`mrlplot`) : au-dessus d'un bon seuil, la courbe devient à peu près **linéaire**.
+- **Stabilité des paramètres** (`threshrange.plot`) : au-dessus d'un bon seuil, la forme estimée reste **stable**.
+
+```{r}
+#| label: gpd-seuil
+#| fig-width: 8
+#| fig-height: 5
+station_gard <- stations$NUM_POSTE[stations$dep == "30"]
+
+jours_gard <- pluie |>
+  semi_join(annuel |> filter(NUM_POSTE == station_gard), by = c("NUM_POSTE", "annee"))
+
+rr_gard <- jours_gard$RR
+
+mrlplot(rr_gard)
+threshrange.plot(rr_gard, r = quantile(rr_gard, c(0.98, 0.999)), type = "GP", nint = 15)
+```
+
+On part du **quantile à 99,5 %** des pluies journalières (à ajuster après lecture des deux graphiques).
+
+```{r}
+#| label: gpd
+u <- unname(quantile(rr_gard, 0.995))
+u
+sum(rr_gard > u)   # nombre de dépassements
+
+fit_gpd <- fevd(rr_gard, threshold = u, type = "GP")
+fit_gpd$results$par
+
+rl_gpd <- return.level(fit_gpd, return.period = c(10, 50, 100), do.ci = TRUE)
+print(rl_gpd)
+```
+
+Comparaison avec la GEV de la même station : les deux approches doivent donner des ordres de grandeur proches, avec un intervalle généralement plus étroit pour la GPD (plus de données).
+
+```{r}
+#| label: comparaison-gev-gpd
+nom_gard <- stations$NOM_USUEL[stations$dep == "30"]
+print(as.data.frame(filter(niveaux_gev, station == nom_gard)))
+```
+
+## 7. Les extrêmes augmentent-ils ? GEV non stationnaire
+
+On laisse la **position** de la GEV dépendre de l'année : mu(t) = mu0 + mu1 x (année - 1987).
+Si mu1 > 0, les maxima se décalent vers le haut avec le temps.
+On compare au modèle stationnaire par un **test du rapport de vraisemblance** (`lr.test`) : statistique = 2 x (écart des log-vraisemblances), loi du khi-deux à 1 degré de liberté (un seul paramètre en plus).
+
+```{r}
+#| label: non-stationnaire
+tests_ns <- map(par_station, \(d) {
+  d  <- d |> mutate(annee_c = annee - 1987)
+  f0 <- fevd(rr_max, data = d, type = "GEV")
+  f1 <- fevd(rr_max, data = d, location.fun = ~ annee_c, type = "GEV")
+  lr <- lr.test(f0, f1)
+  tibble(mu1_mm_par_decennie = unname(10 * f1$results$par["mu1"]),
+         stat_lr = unname(lr$statistic),
+         p_value = lr$p.value)
+}) |>
+  list_rbind(names_to = "station")
+
+print(as.data.frame(tests_ns))
+```
+
+## Limites à annoncer
+
+- Le niveau de retour à 100 ans est extrapolé à partir de 60 à 75 ans de données : **toujours le lire avec son intervalle de confiance**.
+- Les résultats de la GPD dépendent du seuil ; les jours de pluie extrême consécutifs (même épisode) ne sont pas indépendants (pas de dégroupage ici).
+- Une station peut avoir changé d'emplacement ou d'instrument au cours du temps.
+- Un test sur 4 stations ne prouve pas une tendance régionale : il faudrait un réseau de stations plus large.
