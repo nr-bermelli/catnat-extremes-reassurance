@@ -1,0 +1,269 @@
+---
+title: "Partie A - Fréquence des catastrophes naturelles en France (1983-2023)"
+author: "Nour Bermelli"
+format:
+  html:
+    toc: true
+    code-fold: false
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+## 0. Packages
+
+On charge seulement **tidyverse** (lecture, manipulation, graphiques) et **here** (chemins de fichiers).
+MASS n'est **pas** chargé : on appelle `MASS::glm.nb()` directement, ce qui évite le conflit sur `select()`.
+
+`here::here("data", "raw", "x.csv")` construit le chemin à partir de la racine du projet (le dossier qui contient le `.Rproj`).
+C'est indispensable dans un `.qmd` : quand on exécute ou qu'on rend le document, R se place dans le dossier **du document**, pas dans celui du projet.
+
+```{r}
+#| label: packages
+library(tidyverse)
+library(here)
+```
+
+## 1. Téléchargement (une seule fois)
+
+Source : data.gouv.fr, « Arrêtés de catastrophe naturelle par commune » (base GASPAR, mise en forme par TACCT), fichier `catnat.csv`, 50 Mo.
+`if (!file.exists(...))` : on ne télécharge que si le fichier n'est pas déjà là.
+`timeout = 600` laisse 10 minutes au téléchargement (60 secondes par défaut).
+`mode = "wb"` copie les octets tels quels.
+
+```{r}
+#| label: telechargement
+url_catnat <- "https://www.data.gouv.fr/api/1/datasets/r/b3d02000-5f25-4967-a210-a4051dd620a1"
+fic_catnat <- here("data", "raw", "catnat.csv")
+
+if (!file.exists(fic_catnat)) {
+  options(timeout = 600)
+  download.file(url_catnat, fic_catnat, mode = "wb")
+}
+```
+
+## 2. Lecture
+
+Le fichier n'a **pas de ligne d'en-tête** et utilise `;` comme séparateur : on donne nous-mêmes les 16 noms de colonnes.
+Tout est lu en texte (`col_character()`) pour ne pas abîmer les codes (`"04"`, `"2A"`). On convertira ensuite ce qui doit l'être.
+
+```{r}
+#| label: lecture
+noms_col <- c("id", "code_insee", "commune", "code_epci", "epci",
+              "code_dep", "departement", "code_reg",
+              "code_petr", "petr", "code_pnr", "pnr",
+              "peril", "debut_evt", "fin_evt", "date_arrete")
+
+catnat_brut <- read_delim(fic_catnat, delim = ";",
+                          col_names = noms_col,
+                          col_types = cols(.default = col_character()))
+nrow(catnat_brut)
+```
+
+## 3. Nettoyage
+
+- `filter(str_detect(id, "^[0-9]+$"))` : on ne garde que les lignes dont l'identifiant est un nombre (sécurité contre une ligne d'en-tête cachée).
+- `across(...)` : la même transformation sur les 3 colonnes de dates. On garde les 10 premiers caractères (`2017-07-01`), puis on convertit en date.
+- `annee = year(debut_evt)` : l'année **de l'événement**, pas celle de l'arrêté (une sécheresse de 2023 reconnue en 2024 compte pour 2023).
+
+```{r}
+#| label: nettoyage
+catnat <- catnat_brut |>
+  filter(str_detect(id, "^[0-9]+$")) |>
+  mutate(across(c(debut_evt, fin_evt, date_arrete),
+                ~ as.Date(str_sub(.x, 1, 10))),
+         annee = year(debut_evt)) |>
+  dplyr::select(code_insee, commune, code_dep, departement,
+                peril, debut_evt, fin_evt, date_arrete, annee)
+
+nrow(catnat)
+range(catnat$annee, na.rm = TRUE)
+count(catnat, peril, sort = TRUE)
+```
+
+## 4. Familles de périls
+
+`case_when()` : un « si... alors... » à plusieurs branches ; `.default` couvre tout le reste.
+La « sécheresse » Cat Nat et le « retrait-gonflement des argiles » sont le même phénomène (fissures des maisons sur sol argileux). Le second libellé n'a existé que de 2016 à 2021.
+
+```{r}
+#| label: familles
+catnat <- catnat |>
+  mutate(famille = case_when(
+    peril == "Inondations" ~ "Inondation",
+    peril %in% c("Sécheresse", "Retrait-gonflement des argiles") ~ "Sécheresse",
+    peril == "Mouvements de terrain" ~ "Mouvements de terrain",
+    .default = "Autres"
+  ))
+
+count(catnat, famille, sort = TRUE)
+```
+
+## 5. Comptage département x année x famille (France métropolitaine)
+
+- `filter(!str_starts(code_dep, "97"))` retire les DROM : on garde 96 départements.
+- `count()` : nombre d'arrêtés par combinaison (comme un `GROUP BY ... COUNT(*)`).
+- `complete()` : **étape cruciale**. Une année sans arrêté vaut **0**, pas « manquant ». On crée toutes les combinaisons et on met 0 là où rien n'a été compté. Sans ces zéros, le modèle de Poisson surestimerait les fréquences.
+
+```{r}
+#| label: comptage
+freq <- catnat |>
+  filter(!str_starts(code_dep, "97")) |>
+  count(code_dep, annee, famille, name = "nb_arretes") |>
+  complete(code_dep, annee = 1982:2025, famille,
+           fill = list(nb_arretes = 0))
+
+nrow(freq)             # attendu : 96 x 44 x 4 = 16 896
+n_distinct(freq$code_dep)
+
+freq |> group_by(annee) |> summarise(total = sum(nb_arretes)) |> tail(8) |> as.data.frame()
+```
+
+**Choix de période : 1983-2023.** 1982 est une demi-année (régime créé en juillet 1982) ; 2024-2025 sont incomplètes (les sécheresses sont reconnues 1 à 2 ans après) ; la sécheresse n'apparaît qu'à partir de 1988, donc ses zéros antérieurs signifient « non couvert » et sont retirés.
+
+## 6. Exposition : nombre de communes par département
+
+Source : Code officiel géographique 2025 de l'Insee.
+`TYPECOM == "COM"` garde les vraies communes (pas les arrondissements municipaux ni les communes déléguées).
+
+```{r}
+#| label: exposition
+url_cog <- "https://www.insee.fr/fr/statistiques/fichier/8377162/v_commune_2025.csv"
+fic_cog <- here("data", "raw", "v_commune_2025.csv")
+if (!file.exists(fic_cog)) download.file(url_cog, fic_cog, mode = "wb")
+
+communes_dep <- read_csv(fic_cog, col_types = cols(.default = col_character())) |>
+  filter(TYPECOM == "COM") |>
+  count(DEP, name = "nb_communes") |>
+  rename(code_dep = DEP)
+```
+
+## 7. Base de modélisation
+
+- `left_join()` ajoute le nombre de communes à chaque ligne.
+- `factor(..., levels = ...)` : Inondation est la famille de référence.
+- `annee_c = annee - 2003` : l'année centrée sur le milieu de la période (la constante correspond à 2003).
+
+```{r}
+#| label: base
+base <- freq |>
+  filter(between(annee, 1983, 2023)) |>
+  filter(!(famille == "Sécheresse" & annee < 1988)) |>
+  left_join(communes_dep, by = "code_dep") |>
+  mutate(famille = factor(famille, levels = c("Inondation", "Sécheresse",
+                                              "Mouvements de terrain", "Autres")),
+         annee_c = annee - 2003)
+
+nrow(base)                    # attendu : 15 264
+sum(is.na(base$nb_communes))  # attendu : 0
+```
+
+**Base des modèles : 3 familles climatiques.** La famille « Autres » (surtout des tempêtes) chute de près de 19 % par an pour une raison réglementaire : depuis 1990, les effets du vent relèvent de la garantie tempête des contrats, et non plus du régime Cat Nat. Ses comptes, très concentrés en début de période puis presque nuls, empêchaient aussi le modèle à effet département de converger. On la garde dans le graphique descriptif, mais pas dans les modèles.
+`droplevels()` supprime le niveau « Autres », devenu vide, du facteur.
+
+```{r}
+#| label: base-modeles
+base_mod <- base |>
+  filter(famille != "Autres") |>
+  mutate(famille = droplevels(famille))
+
+nrow(base_mod)   # attendu : 15 264 - 96 x 41 = 11 328
+```
+
+## 8. Vue d'ensemble : arrêtés pour 100 communes
+
+```{r}
+#| label: graphique-taux
+#| fig-width: 9
+#| fig-height: 5
+base |>
+  group_by(famille, annee) |>
+  summarise(taux = 100 * sum(nb_arretes) / sum(nb_communes), .groups = "drop") |>
+  ggplot(aes(annee, taux)) +
+  geom_col(fill = "#2a6f97") +
+  facet_wrap(~ famille, scales = "free_y") +
+  labs(x = NULL, y = "Arrêtés pour 100 communes",
+       title = "Arrêtés de catastrophe naturelle par an, France métropolitaine",
+       caption = "Source : GASPAR (data.gouv.fr), COG Insee 2025") +
+  theme_minimal()
+```
+
+## 9. GLM de Poisson avec exposition
+
+- `famille + famille:annee_c` : une pente annuelle **par famille**, lue directement.
+- `offset(log(nb_communes))` : l'exposition. On modélise le nombre d'arrêtés **par commune**.
+- Statistique de dispersion = somme des résidus de Pearson au carré / degrés de liberté. Sous Poisson, elle doit valoir environ 1.
+
+```{r}
+#| label: poisson
+m_pois <- glm(nb_arretes ~ famille + famille:annee_c +
+                offset(log(nb_communes)),
+              family = poisson, data = base_mod)
+summary(m_pois)
+
+dispersion <- sum(residuals(m_pois, type = "pearson")^2) / df.residual(m_pois)
+dispersion
+```
+
+## 10. Binomiale négative, sans puis avec effet département
+
+La binomiale négative suppose Var(N) = mu + mu^2 / theta. Plus theta est petit, plus la surdispersion est forte.
+Pour éviter la divergence de l'algorithme, on part des coefficients de Poisson (`start`) et d'un theta initial de 1 (`init.theta`).
+`code_dep` ajoute un effet fixe par département : les tendances sont estimées « à département égal ».
+
+```{r}
+#| label: binomiale-negative
+m_nb <- MASS::glm.nb(nb_arretes ~ famille + famille:annee_c +
+                       offset(log(nb_communes)),
+                     data = base_mod,
+                     start = coef(m_pois), init.theta = 1,
+                     control = glm.control(maxit = 100))
+
+m_pois_dep <- glm(nb_arretes ~ famille + famille:annee_c + code_dep +
+                    offset(log(nb_communes)),
+                  family = poisson, data = base_mod)
+
+m_nb_dep <- MASS::glm.nb(nb_arretes ~ famille + famille:annee_c + code_dep +
+                           offset(log(nb_communes)),
+                         data = base_mod,
+                         start = coef(m_pois_dep), init.theta = 1,
+                         control = glm.control(maxit = 100))
+
+c(m_nb = m_nb$converged, m_nb_dep = m_nb_dep$converged)   # les deux doivent valoir TRUE
+```
+
+## 11. Choix du modèle par AIC
+
+AIC = -2 x log-vraisemblance + 2 x nombre de paramètres. **Le plus petit gagne.**
+
+```{r}
+#| label: aic
+as.data.frame(AIC(m_pois, m_nb, m_pois_dep, m_nb_dep))
+
+c(theta_nb = m_nb$theta, theta_nb_dep = m_nb_dep$theta)
+```
+
+## 12. Tendance annuelle par famille (modèle retenu)
+
+`exp(beta) - 1` donne l'évolution en % par an ; l'intervalle de confiance à 95 % est `exp(beta +/- 1,96 x écart-type) - 1`.
+
+```{r}
+#| label: tendances
+tendances <- broom::tidy(m_nb_dep) |>
+  filter(str_detect(term, ":annee_c")) |>
+  mutate(famille  = term |> str_remove("^famille") |> str_remove(":annee_c$"),
+         evol_pct = 100 * (exp(estimate) - 1),
+         ic_bas   = 100 * (exp(estimate - 1.96 * std.error) - 1),
+         ic_haut  = 100 * (exp(estimate + 1.96 * std.error) - 1)) |>
+  dplyr::select(famille, evol_pct, ic_bas, ic_haut, p.value)
+
+as.data.frame(tendances)
+```
+
+## Limites à annoncer
+
+- Un arrêté n'est pas un sinistre : il reconnaît l'état de catastrophe naturelle, pas le coût des dommages.
+- Les règles de reconnaissance changent : la sécheresse n'est couverte qu'à partir de 1988-1989, et les effets du vent relèvent depuis 1990 de la garantie tempête des contrats, et non plus du régime Cat Nat. La baisse de la famille « Autres » est donc en grande partie réglementaire.
+- Les années de crise (1999, 2003, 2018, 2022) touchent tous les départements en même temps : les observations d'une même année ne sont pas indépendantes. La surdispersion est d'ailleurs temporelle plutôt que géographique (theta ne bouge presque pas quand on ajoute l'effet département).
+- La famille « Autres » est exclue des modèles (baisse surtout réglementaire).
