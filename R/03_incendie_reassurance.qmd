@@ -1,0 +1,256 @@
+---
+title: "Partie C - Sinistres incendie danois : queue, réassurance et capital"
+author: "Nour Bermelli"
+format:
+  html:
+    toc: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+## 0. Packages
+
+`fitdistrplus` charge MASS : on le charge **en premier**, et tidyverse **en dernier**, pour que `dplyr::select()` garde la priorité.
+
+```{r}
+#| label: packages
+library(fitdistrplus)
+library(extRemes)
+library(tidyverse)
+library(here)
+```
+
+## 1. Données
+
+Jeu `danishuni` du package fitdistrplus : 2 167 sinistres incendie de Copenhagen Re, 1980-1990, en millions de couronnes danoises corrigées de l'inflation (référence classique de McNeil, 1996).
+On a besoin de la **fréquence annuelle** (lambda = nombre de sinistres / nombre d'années) et des **montants**.
+
+```{r}
+#| label: donnees
+data("danishuni", package = "fitdistrplus")
+pertes   <- danishuni$Loss
+n        <- length(pertes)
+n_annees <- n_distinct(year(danishuni$Date))
+lambda   <- n / n_annees
+
+c(n = n, annees = n_annees, lambda = lambda)
+summary(pertes)
+quantile(pertes, c(0.90, 0.99, 0.999))
+```
+
+```{r}
+#| label: histogramme
+#| fig-width: 8
+#| fig-height: 4
+ggplot(danishuni, aes(Loss)) +
+  geom_histogram(bins = 60, fill = "#2a6f97") +
+  scale_x_log10() +
+  labs(x = "Montant du sinistre (M DKK, échelle log)", y = "Nombre de sinistres",
+       title = "Sinistres incendie danois, 1980-1990") +
+  theme_minimal()
+```
+
+## 2. La queue est-elle lourde ? Excès moyens et estimateur de Hill
+
+**Excès moyens :** e(u) = moyenne de (X - u) pour les sinistres au-dessus de u. Une courbe **croissante et à peu près linéaire** signale une queue de type Pareto (lourde). Pour une loi exponentielle, elle serait plate.
+
+```{r}
+#| label: exces-moyens
+#| fig-width: 8
+#| fig-height: 5
+mrlplot(pertes)
+```
+
+**Estimateur de Hill :** avec les k plus gros sinistres X(1) >= X(2) >= ..., xi(k) = moyenne des log X(i) pour i <= k, moins log X(k+1).
+On le trace en fonction de k et on cherche une **zone stable**. xi > 0 = queue lourde ; 1/xi est l'indice de queue (si xi > 0,5, la variance théorique n'existe pas).
+
+- `sort(..., decreasing = TRUE)` trie du plus grand au plus petit.
+- `map_dbl(k, ...)` calcule l'estimateur pour chaque valeur de k et renvoie un vecteur de nombres.
+
+```{r}
+#| label: hill
+#| fig-width: 8
+#| fig-height: 4
+x_tri <- sort(pertes, decreasing = TRUE)
+
+hill <- tibble(k = 10:500) |>
+  mutate(xi = map_dbl(k, \(k) mean(log(x_tri[1:k])) - log(x_tri[k + 1])))
+
+ggplot(hill, aes(k, xi)) +
+  geom_line(colour = "#2a6f97") +
+  labs(x = "Nombre k de plus gros sinistres utilisés", y = "xi estimé (Hill)",
+       title = "Estimateur de Hill") +
+  theme_minimal()
+```
+
+## 3. Loi GPD au-dessus du seuil u = 10
+
+Seuil u = 10 M DKK, le choix de référence de McNeil (1996), cohérent avec le graphique des excès moyens.
+Au-dessus de u, les excès suivent une GPD(sigma, xi). En dessous, on garde la distribution **empirique**.
+
+```{r}
+#| label: gpd
+u   <- 10
+n_u <- sum(pertes > u)
+n_u
+
+fit_gpd <- fevd(pertes, threshold = u, type = "GP")
+sigma   <- unname(fit_gpd$results$par["scale"])
+xi      <- unname(fit_gpd$results$par["shape"])
+c(sigma = sigma, xi = xi)
+
+ci(fit_gpd, type = "parameter")
+```
+
+## 4. Comparaison avec une loi lognormale
+
+On ajuste une lognormale sur **tous** les sinistres (`fitdist`, maximum de vraisemblance), comme le ferait une approche naïve, puis on compare le **nombre de sinistres prévus au-delà de différents montants** avec ce qui a été observé.
+
+- Lognormale : n x P(X > x), avec `plnorm(..., lower.tail = FALSE)`.
+- GPD : n_u x (1 + xi (x - u) / sigma)^(-1/xi), la formule de la queue de Pareto généralisée.
+
+```{r}
+#| label: lognormale
+fit_ln  <- fitdist(pertes, "lnorm")
+meanlog <- unname(fit_ln$estimate["meanlog"])
+sdlog   <- unname(fit_ln$estimate["sdlog"])
+
+queue_gpd <- function(x) n_u * (1 + xi * (x - u) / sigma)^(-1 / xi)
+
+comparaison <- tibble(montant = c(20, 50, 100, 150, 250)) |>
+  mutate(observe    = map_int(montant, \(s) sum(pertes > s)),
+         lognormale = n * plnorm(montant, meanlog, sdlog, lower.tail = FALSE),
+         gpd        = queue_gpd(montant))
+
+print(as.data.frame(comparaison))
+```
+
+**Graphique de queue (échelles log-log) :** la fréquence empirique de dépassement (points) comparée aux deux modèles (courbes).
+
+```{r}
+#| label: graphique-queue
+#| fig-width: 8
+#| fig-height: 5
+au_dessus <- sort(pertes[pertes > u])
+empirique <- tibble(x = au_dessus, survie = (n_u:1) / n)
+
+modeles <- tibble(x = seq(u, 300, length.out = 300)) |>
+  mutate(Lognormale = plnorm(x, meanlog, sdlog, lower.tail = FALSE),
+         GPD        = queue_gpd(x) / n) |>
+  pivot_longer(-x, names_to = "modele", values_to = "survie")
+
+ggplot() +
+  geom_point(data = empirique, aes(x, survie), colour = "grey30", size = 1) +
+  geom_line(data = modeles, aes(x, survie, colour = modele), linewidth = 0.9) +
+  scale_x_log10() + scale_y_log10() +
+  scale_colour_manual(values = c(GPD = "#2a6f97", Lognormale = "#c1121f")) +
+  labs(x = "Montant (M DKK)", y = "P(X > x)", colour = NULL,
+       title = "Queue des sinistres : la lognormale sous-estime les gros sinistres") +
+  theme_minimal()
+```
+
+## 5. Simulation Monte-Carlo de la charge annuelle
+
+Modèle collectif : la charge annuelle S est la somme de N sinistres, avec N ~ Poisson(lambda).
+Coût d'un sinistre : avec probabilité n_u / n, il est au-dessus de u et tiré dans la GPD ; sinon, il est tiré au hasard parmi les sinistres observés sous u.
+
+- **Tirage GPD par inversion** : si U ~ uniforme(0,1), alors u + sigma / xi x (U^(-xi) - 1) suit la GPD au-dessus de u.
+- `sample(..., replace = TRUE)` tire avec remise dans les sinistres observés (bootstrap).
+- **Tranche XL 50 xs 20** : pour chaque sinistre, le réassureur paie la part entre 20 et 70 M DKK, soit min(max(X - 20, 0), 50).
+- `rep(seq_len(n_sim), nb)` donne à chaque sinistre le numéro de son année ; `rowsum()` additionne les sinistres par année (très rapide).
+- `set.seed(2026)` fixe le générateur aléatoire : les résultats sont **reproductibles**.
+
+```{r}
+#| label: simulation
+priorite <- 20
+portee   <- 50
+
+sev_gpd <- function(m) {
+  dans_queue <- runif(m) < n_u / n
+  x <- sample(pertes[pertes <= u], m, replace = TRUE)
+  x[dans_queue] <- u + sigma / xi * (runif(sum(dans_queue))^(-xi) - 1)
+  x
+}
+sev_ln <- function(m) rlnorm(m, meanlog, sdlog)
+
+simuler <- function(n_sim, sev_fun) {
+  nb   <- rpois(n_sim, lambda)
+  id   <- rep(seq_len(n_sim), nb)
+  x    <- sev_fun(sum(nb))
+  cede <- pmin(pmax(x - priorite, 0), portee)
+  tot  <- rowsum(cbind(brut = x, cede = cede), id)
+  tibble(brut = tot[, "brut"], cede = tot[, "cede"], net = brut - cede)
+}
+
+set.seed(2026)
+sim_gpd <- simuler(50000, sev_gpd)
+sim_ln  <- simuler(50000, sev_ln)
+```
+
+## 6. VaR et TVaR à 99,5 % (logique Solvabilité II)
+
+- **VaR 99,5 %** : la charge annuelle dépassée une année sur 200 (le quantile à 99,5 %). C'est la mesure du SCR de Solvabilité II.
+- **TVaR 99,5 %** : la charge moyenne **quand** on dépasse la VaR. Elle regarde ce qui se passe au-delà, ce qui compte avec une queue lourde.
+
+```{r}
+#| label: var-tvar
+indicateurs <- function(s) {
+  var995 <- quantile(s, 0.995, names = FALSE)
+  c(moyenne = mean(s), VaR_99.5 = var995, TVaR_99.5 = mean(s[s >= var995]))
+}
+
+risque <- list("GPD - brut"        = sim_gpd$brut,
+               "GPD - net"         = sim_gpd$net,
+               "Lognormale - brut" = sim_ln$brut,
+               "Lognormale - net"  = sim_ln$net) |>
+  map(\(s) as_tibble_row(indicateurs(s))) |>
+  list_rbind(names_to = "cas")
+
+print(as.data.frame(risque))
+```
+
+## 7. Prime pure de la tranche 50 xs 20
+
+Prime pure = charge annuelle moyenne cédée au réassureur, estimée de trois façons :
+
+- **Burning cost** : ce que la tranche aurait payé sur l'historique, divisé par le nombre d'années.
+- **Modèle GPD** et **modèle lognormal** : moyenne de la charge cédée simulée.
+
+```{r}
+#| label: prime-pure
+cede_hist <- pmin(pmax(pertes - priorite, 0), portee)
+
+primes <- tibble(
+  methode    = c("Burning cost historique", "Modèle GPD", "Modèle lognormal"),
+  prime_pure = c(sum(cede_hist) / n_annees, mean(sim_gpd$cede), mean(sim_ln$cede))
+)
+print(as.data.frame(primes))
+```
+
+```{r}
+#| label: graphique-brut-net
+#| fig-width: 8
+#| fig-height: 4
+sim_gpd |>
+  dplyr::select(brut, net) |>
+  pivot_longer(everything(), names_to = "charge", values_to = "montant") |>
+  ggplot(aes(montant, fill = charge)) +
+  geom_density(alpha = 0.5, colour = NA) +
+  geom_vline(xintercept = indicateurs(sim_gpd$brut)["VaR_99.5"], colour = "#c1121f", linetype = 2) +
+  geom_vline(xintercept = indicateurs(sim_gpd$net)["VaR_99.5"],  colour = "#2a6f97", linetype = 2) +
+  scale_fill_manual(values = c(brut = "#c1121f", net = "#2a6f97")) +
+  coord_cartesian(xlim = c(0, quantile(sim_gpd$brut, 0.999))) +
+  labs(x = "Charge annuelle (M DKK)", y = "Densité", fill = NULL,
+       title = "Charge annuelle brute et nette de la tranche 50 xs 20 (modèle GPD)",
+       subtitle = "Traits pointillés : VaR à 99,5 %") +
+  theme_minimal()
+```
+
+## Limites à annoncer
+
+- Données anciennes (1980-1990) et seulement 11 années : cas d'école, pas une tarification réelle.
+- Le seuil u = 10 est un choix ; xi et la prime de la tranche y sont sensibles.
+- Tranche supposée sans limite annuelle ni reconstitution payante ; fréquence supposée constante (Poisson homogène).
+- Les sinistres sont supposés indépendants entre eux et de leur nombre.
