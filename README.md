@@ -2,15 +2,11 @@
 
 # Catastrophes naturelles, valeurs extrêmes et réassurance (R)
 
-Nour Bermelli, décembre 2026
-
 Fréquence des arrêtés de catastrophe naturelle, pluies extrêmes et
 tarification d’une tranche de réassurance, sur données publiques.
 
 **Outils :** R, tidyverse, GLM (Poisson, binomiale négative), extRemes
 (GEV, GPD), fitdistrplus, simulation Monte-Carlo, Quarto.
-
-## En bref
 
 Trois questions d’assurance non-vie face au climat, traitées sur des
 données publiques :
