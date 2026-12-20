@@ -243,9 +243,3 @@ plus haute protégerait mieux le capital.
 - `README.qmd` : source de cette page (rendue en `README.md`, figures
   dans `reports/figures/`)
 
-## Reproduire
-
-R 4.5 avec les packages `tidyverse`, `extRemes`, `fitdistrplus`, `here`
-et `knitr`. Les données sont téléchargées automatiquement dans
-`data/raw/` (non suivi par git) au premier rendu :
-`quarto::quarto_render("README.qmd")`.
